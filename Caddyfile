@@ -3,7 +3,7 @@
 # :80 block = HTTP access by server IP (works before DNS).
 
 (common) {
-	basic_auth /* {
+	basic_auth {
 		admin REPLACE_WITH_BCRYPT_HASH
 	}
 

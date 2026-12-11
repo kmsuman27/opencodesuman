@@ -25,21 +25,48 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
+
+# caddy lives in 'universe' on Ubuntu; enable it on minimal images that omit it
+if grep -qs '^ID=ubuntu' /etc/os-release 2>/dev/null; then
+  apt-get install -y --no-install-recommends software-properties-common >/dev/null 2>&1 || true
+  if add-apt-repository -y universe >/dev/null 2>&1; then
+    apt-get update
+  fi
+fi
+
 apt-get install -y --no-install-recommends \
   ca-certificates curl git unzip zip python3 python3-flask caddy gnupg
 
-# Install Node.js if missing (needed for opencode npm install)
-if ! command -v node >/dev/null 2>&1; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+# Install Node.js >= 20 + npm if missing/too old (needed for opencode npm install).
+# A preinstalled distro node may be < 20 or ship without npm, so check both.
+NODE_MAJOR=0
+if command -v node >/dev/null 2>&1; then
+  NODE_MAJOR="$(node -v | sed -E 's/^v?([0-9]+).*/\1/')"
+fi
+if ! command -v npm >/dev/null 2>&1 || [[ "${NODE_MAJOR:-0}" -lt 20 ]]; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y --no-install-recommends nodejs
 fi
+hash -r 2>/dev/null || true
 
 # Install opencode system-wide
 if ! command -v opencode >/dev/null 2>&1; then
   npm install -g opencode-ai
 fi
-OPENCODE_BIN="$(command -v opencode)"
-ln -sf "$OPENCODE_BIN" /usr/local/bin/opencode
+OPENCODE_BIN="$(command -v opencode || true)"
+if [[ -z "$OPENCODE_BIN" ]]; then
+  echo "opencode install failed: 'opencode' not found after npm install -g opencode-ai" >&2
+  exit 1
+fi
+# Point /usr/local/bin/opencode at the real binary for systemd. Skip the link
+# when the binary already IS /usr/local/bin/opencode (common with a /usr/local
+# npm prefix, and on redeploys where our symlink already exists): `ln -sf X X`
+# fails with "are the same file" and would abort the install under set -e.
+OPENCODE_REAL="$(readlink -f "$OPENCODE_BIN")"
+if [[ "$OPENCODE_REAL" != "/usr/local/bin/opencode" ]]; then
+  ln -sf "$OPENCODE_REAL" /usr/local/bin/opencode
+fi
+OPENCODE_BIN="/usr/local/bin/opencode"
 
 # Ensure app user exists (Ubuntu images usually have it)
 if ! id "$APP_USER" >/dev/null 2>&1; then
@@ -54,9 +81,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 install -m 644 "$SCRIPT_DIR/zip_portal.py" "$APP_DIR/zip_portal.py"
 install -m 644 "$SCRIPT_DIR/AGENTS.md" "$APP_DIR/AGENTS.md"
 install -m 644 "$SCRIPT_DIR/README.md" "$APP_DIR/README.md" 2>/dev/null || true
+chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 
 # Create env file with secrets (kept out of git)
 ADMIN_PASS_HASH="$(caddy hash-password --plaintext "$ADMIN_PASSWORD")"
+if [[ -z "$ADMIN_PASS_HASH" ]]; then
+  echo "Failed to generate Caddy password hash (is caddy installed?)" >&2
+  exit 1
+fi
 cat > "$APP_DIR/.env" <<ENV
 DOMAIN=${DOMAIN}
 ADMIN_USER=${ADMIN_USER}
@@ -76,7 +108,7 @@ chmod 600 "$APP_DIR/.env"
 if [[ "${ENABLE_TLS:-0}" == "1" ]]; then
 cat > /etc/caddy/Caddyfile <<CADDY
 ${DOMAIN} {
-	basic_auth /* {
+	basic_auth {
 		${ADMIN_USER} __BCRYPT_HASH__
 	}
 	@zips path /zips /zips/*
@@ -91,7 +123,7 @@ CADDY
 else
 cat > /etc/caddy/Caddyfile <<CADDY
 :80 {
-	basic_auth /* {
+	basic_auth {
 		${ADMIN_USER} __BCRYPT_HASH__
 	}
 	@zips path /zips /zips/*
@@ -104,12 +136,24 @@ cat > /etc/caddy/Caddyfile <<CADDY
 }
 CADDY
 fi
-python3 - <<PY2
+# NOTE: the hash must be passed in the environment explicitly. A plain shell
+# variable is not exported to python (the old script read os.environ['HASH'],
+# which was never set -> KeyError -> install aborted here on every fresh deploy).
+HASH="$ADMIN_PASS_HASH" python3 - <<'PY2'
 import os
 p='/etc/caddy/Caddyfile'
 s=open(p).read()
-open(p,'w').write(s.replace('__BCRYPT_HASH__', os.environ['HASH']))
+h=os.environ['HASH']
+assert h and '__BCRYPT_HASH__' not in h, 'empty/invalid bcrypt hash'
+s=s.replace('__BCRYPT_HASH__', h)
+assert '__BCRYPT_HASH__' not in s, 'bcrypt hash injection failed'
+open(p,'w').write(s)
 PY2
+if grep -q '__BCRYPT_HASH__' /etc/caddy/Caddyfile; then
+  echo "Caddyfile still contains the __BCRYPT_HASH__ placeholder" >&2
+  exit 1
+fi
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
 # Keep a reference copy (without secrets) in app dir
 install -m 644 "$SCRIPT_DIR/Caddyfile" "$APP_DIR/Caddyfile.reference"
@@ -123,10 +167,32 @@ done
 sed -i "s|^ExecStart=.*|ExecStart=${OPENCODE_BIN} serve --hostname 127.0.0.1 --port ${OPENCODE_PORT}|" /etc/systemd/system/opencode.service
 
 systemctl daemon-reload
-systemctl enable --now zip-portal.service
-systemctl enable --now opencode.service
+systemctl enable zip-portal.service opencode.service
+# restart (not just 'enable --now', which is a no-op when already running) so
+# redeploys actually pick up the new code, binary and .env
+systemctl restart zip-portal.service opencode.service
 systemctl enable --now caddy
 systemctl reload caddy || systemctl restart caddy
+
+# Verify both services actually come up; fail loudly with logs instead of a
+# false "Installed." (expect: HTTP code, or "any" = any response at all)
+check_http() {
+  local name="$1" url="$2" expect="${3:-200}" code="" i
+  for i in $(seq 1 30); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$url" || true)"
+    if [[ "$code" == "$expect" ]] || { [[ "$expect" == "any" ]] && [[ -n "$code" && "$code" != "000" ]]; }; then
+      echo "OK: ${name} (${url} -> HTTP ${code})"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAILED: ${name} did not respond at ${url} (last HTTP code: ${code:-none})" >&2
+  return 1
+}
+check_http "zip-portal" "http://127.0.0.1:${PORTAL_PORT}/healthz" "200" \
+  || { journalctl -u zip-portal.service -n 50 --no-pager >&2; exit 1; }
+check_http "opencode" "http://127.0.0.1:${OPENCODE_PORT}/" "any" \
+  || { journalctl -u opencode.service -n 50 --no-pager >&2; exit 1; }
 
 # Basic firewall (optional)
 if command -v ufw >/dev/null 2>&1; then
