@@ -1,4 +1,6 @@
 # Reference Caddyfile (installer generates the real /etc/caddy/Caddyfile with secrets).
+# NOTE: 'basic_auth' below is the Caddy >= 2.8 name. Caddy < 2.8 (e.g. Ubuntu apt
+# 2.6.2) calls it 'basicauth' — the installer auto-detects and emits the right one.
 # Domain block = HTTPS (auto when DNS points to this server).
 # :80 block = HTTP access by server IP (works before DNS).
 

@@ -102,13 +102,24 @@ ENV
 chown "$APP_USER:$APP_USER" "$APP_DIR/.env"
 chmod 600 "$APP_DIR/.env"
 
+# The auth directive was renamed in Caddy v2.8.0: older builds (e.g. Ubuntu/
+# Debian apt ships caddy 2.6.2) only accept 'basicauth' and reject 'basic_auth'
+# with "unrecognized directive: basic_auth". Pick the name from the version.
+CADDY_AUTH_DIRECTIVE="basic_auth"
+CADDY_VERSION="$(caddy version 2>/dev/null | awk '{print $1}' | sed -E 's/^v//' || true)"
+CADDY_MINOR="${CADDY_VERSION#*.}"; CADDY_MINOR="${CADDY_MINOR%%.*}"
+if [[ "${CADDY_VERSION%%.*}" == "2" && "$CADDY_MINOR" =~ ^[0-9]+$ && "$CADDY_MINOR" -lt 8 ]]; then
+  CADDY_AUTH_DIRECTIVE="basicauth"
+fi
+echo "Caddy version '${CADDY_VERSION:-unknown}' -> auth directive '${CADDY_AUTH_DIRECTIVE}'"
+
 # Write Caddyfile. Hash contains '$' so inject it safely.
 # Default: HTTP on :80 so it works immediately by server IP and also by domain.
 # For HTTPS after DNS points, set ENABLE_TLS=1.
 if [[ "${ENABLE_TLS:-0}" == "1" ]]; then
 cat > /etc/caddy/Caddyfile <<CADDY
 ${DOMAIN} {
-	basic_auth {
+	${CADDY_AUTH_DIRECTIVE} {
 		${ADMIN_USER} __BCRYPT_HASH__
 	}
 	@zips path /zips /zips/*
@@ -123,7 +134,7 @@ CADDY
 else
 cat > /etc/caddy/Caddyfile <<CADDY
 :80 {
-	basic_auth {
+	${CADDY_AUTH_DIRECTIVE} {
 		${ADMIN_USER} __BCRYPT_HASH__
 	}
 	@zips path /zips /zips/*
