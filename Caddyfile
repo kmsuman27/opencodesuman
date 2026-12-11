@@ -1,0 +1,26 @@
+# Reference Caddyfile (installer generates the real /etc/caddy/Caddyfile with secrets).
+# Domain block = HTTPS (auto when DNS points to this server).
+# :80 block = HTTP access by server IP (works before DNS).
+
+(common) {
+	basic_auth /* {
+		admin REPLACE_WITH_BCRYPT_HASH
+	}
+
+	@zips path /zips /zips/*
+	handle @zips {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:4096
+	}
+}
+
+opencode.suwebsolutions.com {
+	import common
+}
+
+:80 {
+	import common
+}

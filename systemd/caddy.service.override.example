@@ -1,0 +1,4 @@
+# If you prefer to manage Caddy via the default package service, just place
+# /home/ubuntu/client-demos/Caddyfile at /etc/caddy/Caddyfile and run:
+#   sudo systemctl reload caddy
+# This file is only a note/example.
