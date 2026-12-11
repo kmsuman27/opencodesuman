@@ -49,13 +49,21 @@ if ! command -v npm >/dev/null 2>&1 || [[ "${NODE_MAJOR:-0}" -lt 20 ]]; then
 fi
 hash -r 2>/dev/null || true
 
-# Install opencode system-wide
-if ! command -v opencode >/dev/null 2>&1; then
-  npm install -g opencode-ai
+# Install OpenCode V2 system-wide (@opencode/cli). The V1 npm package
+# (opencode-ai) web UI has a known new-session bug: the agent/model dialog
+# keeps an inherited model instead of the selected agent's model, so sending
+# a first message prompts/misbehaves even when a model looks selected
+# (anomalyco/opencode#38333, fixed in V2). Upgrade in place if V1 is present.
+OPENCODE_MAJOR=""
+if command -v opencode >/dev/null 2>&1; then
+  OPENCODE_MAJOR="$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1 || true)"
+fi
+if ! [[ "${OPENCODE_MAJOR:-}" =~ ^[0-9]+$ ]] || [[ "${OPENCODE_MAJOR}" -lt 2 ]]; then
+  npm install -g @opencode/cli@latest
 fi
 OPENCODE_BIN="$(command -v opencode || true)"
 if [[ -z "$OPENCODE_BIN" ]]; then
-  echo "opencode install failed: 'opencode' not found after npm install -g opencode-ai" >&2
+  echo "opencode install failed: 'opencode' not found after npm install -g @opencode/cli@latest" >&2
   exit 1
 fi
 # Point /usr/local/bin/opencode at the real binary for systemd. Skip the link
